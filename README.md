@@ -4,8 +4,8 @@ This x86-64 UEFI driver automatically supplies F1 to the Dell Precision T5810
 and T7810 A34 firmware error screen. It needs no keyboard, operating-system
 service, network connection, AMT configuration, or BIOS modification.
 
-**Status:** Live-tested on a T5810 A34 and a T7810 A34 through unattended warm
-and S5 cold boots.
+**Status:** Live-tested through unattended warm and cold boots on a T5810 A34,
+and through unattended warm reboots on a T7810 A34.
 
 ## Compatibility
 
@@ -74,21 +74,69 @@ with the platform's complete hardware path. An abbreviated
 Reboot through the real warning screen without pressing a key. Reaching the
 configured boot target is the only compatibility test that matters.
 
+## Cover every SATA port
+
+The full path names the SATA port of the disk. `Sata(2,65535,0)` is port 2,
+which Linux calls `ata3`: Linux counts ports from 1, the device path from 0.
+When the disk or its cable moves to another port, the firmware finds no file at
+the path, loads no driver, and the F1 screen waits again (issue #1). Copy the
+entry once for every other port, and keep the port in use first in
+`DriverOrder`. The firmware skips an entry whose port does not hold this disk;
+on a T7810 A34 such an entry added no measurable start time.
+
+The T7810 has six SATA connectors on `Pci(0x1f,0x2)`, ports 0 to 5: HDD-0 to
+HDD-3, ODD-0 and ODD-1. Each copy differs from the created entry in one byte,
+the port. Set `src` to the number that efibootmgr created, leave its port out
+of the list, and give every other port an unused number:
+
+```sh
+v=/sys/firmware/efi/efivars
+g=8be4df61-93ca-11d2-aa0d-00e098032b8c
+src=0000
+for pair in 0:0001 1:0003 3:0004 4:0005 5:0006; do
+	port=${pair%:*} new=${pair#*:}
+	sudo xxd -p -c 4096 "$v/Driver$src-$g" |
+		sed -E "s/03120a00..00ffff0000/03120a000${port}00ffff0000/" |
+		xxd -r -p > "/tmp/Driver$new"
+	sudo cmp -l "$v/Driver$src-$g" "/tmp/Driver$new" | wc -l    # prints 1
+	sudo dd if="/tmp/Driver$new" of="$v/Driver$new-$g" bs=4096 status=none
+done
+sudo efibootmgr --driver --bootorder 0000,0001,0003,0004,0005,0006
+sudo efibootmgr --driver --verbose
+```
+
+Two copies load only when two attached disks hold a partition with the same
+GPT unique GUID, such as a clone of the boot disk. That is harmless. Each loaded
+copy keeps its own state and installs the protocol on a new handle. Dell's event
+enables every copy and each queues its own cleanup, and whichever copy Dell
+queries answers the same `TRUE, FALSE` pairs.
+
 ## Check that it loads
 
 `tools/probe.c` is an observer driver that installs no protocol. It writes the
 non-volatile variables `F1SkipLoad` when the firmware loads it and `F1SkipEvent`
 when the Dell error event fires. Build it with `make probe`, install
-`build/probe.efi` as a second driver entry the same way, and look for both names
-in `/sys/firmware/efi/efivars` after a boot. Remove the entry afterwards.
+`build/probe.efi` as a second driver entry the same way, with copies for every
+port, and look for both names in `/sys/firmware/efi/efivars` after a boot.
+
+The variables stay until deleted. The probe can stay installed: delete both
+variables before a restart and look for them after it. When a start stops at
+the F1 screen, a missing `F1SkipLoad` means that no entry path matched the disk.
+
+```sh
+sudo chattr -i /sys/firmware/efi/efivars/F1Skip*-6b4d1c2e-1f0a-4d3b-9a2c-5e7f1d2a3b4c
+sudo rm /sys/firmware/efi/efivars/F1Skip*-6b4d1c2e-1f0a-4d3b-9a2c-5e7f1d2a3b4c
+```
 
 ## Remove
 
-Use `efibootmgr --driver` to obtain the four-digit entry number:
+Use `efibootmgr --driver` to obtain the four-digit number of every entry
+labelled `Dell F1 skip` or `Dell F1 skip probe`, and delete each:
 
 ```sh
 sudo efibootmgr --driver --bootnum NNNN --delete-bootnum
 sudo rm /boot/efi/EFI/DellF1Skip/DellF1Skip.efi
+sudo rm -f /boot/efi/EFI/DellF1Skip/probe.efi
 sudo rmdir /boot/efi/EFI/DellF1Skip 2>/dev/null || true
 ```
 
